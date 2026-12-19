@@ -14,7 +14,7 @@ const DDL: &str = "CREATE TABLE claim_write (
   caller_fingerprint  BINARY(32)      NULL DEFAULT NULL,
   created_at          TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (project_id, user_id, idem_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 
 async fn setup(db: &str) -> MySqlPool {
     let pool = common::scratch_pool(db).await;

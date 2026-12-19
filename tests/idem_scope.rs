@@ -16,7 +16,7 @@ const DDL: &str = "CREATE TABLE claim_write (
   caller_fingerprint  BINARY(32)      NULL DEFAULT NULL,
   created_at          TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (project_id, user_id, idem_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 
 async fn setup(db: &str) -> MySqlPool {
     let pool = common::scratch_pool(db).await;
@@ -182,5 +182,33 @@ async fn scoping_holds_for_other_identities_and_payloads() {
     assert_eq!(
         stored_response(&pool, "projA", "userA", "keyA").await,
         b"R2".to_vec()
+    );
+}
+
+#[tokio::test]
+async fn record_is_scoped_to_its_own_user() {
+    use yadgar_store::idem::Claimed;
+    let pool = setup("store_idem_scope_record_1").await;
+
+    // N2: u1 and u2 claim the same key; each records its own response.
+    assert_eq!(
+        claim_commit(&pool, "p1", "u1", "k1", "ResolveTags", b"abc").await,
+        Claimed::Fresh
+    );
+    record_commit(&pool, "p1", "u1", "k1", "ResolveTags", b"R1").await;
+    assert_eq!(
+        claim_commit(&pool, "p1", "u2", "k1", "ResolveTags", b"abc").await,
+        Claimed::Fresh
+    );
+    record_commit(&pool, "p1", "u2", "k1", "ResolveTags", b"R2").await;
+
+    // N2: u2's record did not overwrite u1's response.
+    assert_eq!(
+        claim_commit(&pool, "p1", "u1", "k1", "ResolveTags", b"abc").await,
+        Claimed::Replay(b"R1".to_vec())
+    );
+    assert_eq!(
+        claim_commit(&pool, "p1", "u2", "k1", "ResolveTags", b"abc").await,
+        Claimed::Replay(b"R2".to_vec())
     );
 }

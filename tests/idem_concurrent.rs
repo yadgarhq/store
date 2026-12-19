@@ -1,6 +1,11 @@
 //! AC9: a concurrent second claim of the same key waits for the first
 //! transaction, then replays its committed response or, after a rollback,
 //! becomes the fresh claim.
+//!
+//! The read-view cases pin the transaction contract in `src/idem.rs`: a read
+//! before the claim is safe at READ COMMITTED, fails with error 1020 at
+//! REPEATABLE READ under snapshot isolation, and needs the locking replay read
+//! when snapshot isolation is OFF.
 
 mod common;
 
@@ -18,7 +23,7 @@ const DDL: &str = "CREATE TABLE claim_write (
   caller_fingerprint  BINARY(32)      NULL DEFAULT NULL,
   created_at          TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (project_id, user_id, idem_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 
 async fn pool_with_table(db: &str) -> MySqlPool {
     let pool = common::scratch_pool(db).await;
@@ -198,16 +203,28 @@ async fn ac9_triangulation_other_key_payload_rpc_fresh_after_rollback() {
     waits_then_fresh("store_idem_conc_4", "p2", "k9", "PromoteTag", b"abd").await;
 }
 
-/// B sets its read snapshot BEFORE A claims and commits; B's later claim must
-/// still see A's committed row (a locking read), not its stale snapshot.
-async fn snapshot_then_replays(
+/// How B opens its transaction before it takes a read view.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// READ COMMITTED: the contract's second branch.
+    ReadCommitted,
+    /// REPEATABLE READ with `innodb_snapshot_isolation` set as given.
+    RepeatableRead { snapshot_isolation: bool },
+}
+
+/// B takes a read view BEFORE A claims and commits, then claims the same key.
+/// Returns B's claim outcome. B runs on a dedicated connection, so its
+/// session settings never reach another test's transaction.
+async fn read_view_first(
     db: &str,
+    mode: Mode,
     project: &str,
     key: &str,
     rpc: &str,
     payload: &[u8],
     resp: &[u8],
-) {
+) -> Result<yadgar_store::idem::Claimed, yadgar_store::idem::IdemError> {
+    use sqlx::Connection;
     use yadgar_store::idem::{claim, record, Claim, ClaimTable, Claimed};
     let pool = pool_with_table(db).await;
     let table = ClaimTable::new("claim_write").expect("table");
@@ -219,12 +236,25 @@ async fn snapshot_then_replays(
         caller: None,
     };
 
-    // B fixes its snapshot with a plain consistent read; the table is empty.
-    let mut b = pool.begin().await.expect("begin B");
+    let mut conn = pool.acquire().await.expect("acquire B").detach();
+    let setup = match mode {
+        Mode::ReadCommitted => "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        Mode::RepeatableRead {
+            snapshot_isolation: true,
+        } => "SET SESSION innodb_snapshot_isolation = ON",
+        Mode::RepeatableRead {
+            snapshot_isolation: false,
+        } => "SET SESSION innodb_snapshot_isolation = OFF",
+    };
+    sqlx::query(setup)
+        .execute(&mut conn)
+        .await
+        .expect("B session setup");
+    let mut b = conn.begin().await.expect("begin B");
     let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM claim_write")
         .fetch_one(&mut *b)
         .await
-        .expect("B snapshot read");
+        .expect("B read before the claim");
     assert_eq!(seen, 0);
 
     // A claims, records and commits on another connection.
@@ -238,18 +268,20 @@ async fn snapshot_then_replays(
     record(&mut a, &table, &spec, resp).await.expect("record A");
     a.commit().await.expect("commit A");
 
-    // AC9: B's claim of the same key returns Replay of A's committed response.
     let out = claim(&mut b, &table, &spec, payload).await;
-    assert_eq!(out.expect("B claim"), Claimed::Replay(resp.to_vec()));
-    b.commit().await.expect("commit B");
+    b.rollback().await.expect("end B");
     assert_eq!(rows(&pool).await, 1);
+    out
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ac9_claim_after_earlier_snapshot_sees_committed_row() {
-    // AC9: B's snapshot predates A's commit; B still replays R1.
-    snapshot_then_replays(
+async fn ac9_read_committed_after_earlier_read_replays() {
+    use yadgar_store::idem::Claimed;
+    // Contract: at READ COMMITTED a read before the claim is harmless; B
+    // replays A's committed response.
+    let out = read_view_first(
         "store_idem_conc_5",
+        Mode::ReadCommitted,
         "p1",
         "k1",
         "ResolveTags",
@@ -257,10 +289,86 @@ async fn ac9_claim_after_earlier_snapshot_sees_committed_row() {
         b"R1",
     )
     .await;
+    assert_eq!(out.expect("B claim"), Claimed::Replay(b"R1".to_vec()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ac9_triangulation_earlier_snapshot_other_literals() {
-    // AC9: same snapshot behaviour for different literals.
-    snapshot_then_replays("store_idem_conc_6", "p2", "k9", "PromoteTag", b"abd", b"R2").await;
+async fn ac9_read_committed_triangulation_other_literals() {
+    use yadgar_store::idem::Claimed;
+    let out = read_view_first(
+        "store_idem_conc_6",
+        Mode::ReadCommitted,
+        "p2",
+        "k9",
+        "PromoteTag",
+        b"abd",
+        b"R2",
+    )
+    .await;
+    assert_eq!(out.expect("B claim"), Claimed::Replay(b"R2".to_vec()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ac9_stale_read_view_with_snapshot_isolation_is_error_1020() {
+    use yadgar_store::idem::IdemError;
+    // Documented hazard: REPEATABLE READ, a read before the claim, and
+    // snapshot isolation ON. The claim's INSERT fails with ER_CHECKREAD.
+    let out = read_view_first(
+        "store_idem_conc_7",
+        Mode::RepeatableRead {
+            snapshot_isolation: true,
+        },
+        "p1",
+        "k1",
+        "ResolveTags",
+        b"abc",
+        b"R1",
+    )
+    .await;
+    let number = match out {
+        Err(IdemError::Database(sqlx::Error::Database(e))) => e
+            .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+            .map(|m| m.number()),
+        other => panic!("expected error 1020, got {other:?}"),
+    };
+    assert_eq!(number, Some(1020));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ac9_locking_read_sees_row_past_stale_read_view() {
+    use yadgar_store::idem::Claimed;
+    // REPEATABLE READ, a read before the claim, snapshot isolation OFF: the
+    // INSERT reports a duplicate, and only a locking read finds A's row. A
+    // plain read would see the stale view and find no row.
+    let out = read_view_first(
+        "store_idem_conc_8",
+        Mode::RepeatableRead {
+            snapshot_isolation: false,
+        },
+        "p1",
+        "k1",
+        "ResolveTags",
+        b"abc",
+        b"R1",
+    )
+    .await;
+    assert_eq!(out.expect("B claim"), Claimed::Replay(b"R1".to_vec()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ac9_locking_read_triangulation_other_literals() {
+    use yadgar_store::idem::Claimed;
+    let out = read_view_first(
+        "store_idem_conc_9",
+        Mode::RepeatableRead {
+            snapshot_isolation: false,
+        },
+        "p2",
+        "k9",
+        "PromoteTag",
+        b"abd",
+        b"R2",
+    )
+    .await;
+    assert_eq!(out.expect("B claim"), Claimed::Replay(b"R2".to_vec()));
 }

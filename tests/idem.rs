@@ -14,7 +14,7 @@ const DDL: &str = "CREATE TABLE claim_write (
   caller_fingerprint  BINARY(32)      NULL DEFAULT NULL,
   created_at          TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (project_id, user_id, idem_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const SHA_EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -146,4 +146,43 @@ fn fingerprint_is_sha256_of_payload() {
     assert_eq!(hex(&fingerprint(b"")), SHA_EMPTY);
     // AC1: triangulation, a third payload gives its own digest.
     assert_eq!(hex(&fingerprint(b"abd")), SHA_ABD);
+}
+
+#[tokio::test]
+async fn reserved_word_table_name_works() {
+    use yadgar_store::idem::{self, Claim, ClaimTable, Claimed};
+    // N1: `order` passes ClaimTable::new and is a reserved word, so every SQL
+    // site must quote it.
+    let pool = common::scratch_pool("store_idem_reserved_1").await;
+    // AUDIT: DDL is a literal in this test, not input.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        DDL.replace("CREATE TABLE claim_write", "CREATE TABLE `order`"),
+    ))
+    .execute(&pool)
+    .await
+    .expect("create `order`");
+    let table = ClaimTable::new("order").expect("table");
+    let c = Claim {
+        project_id: "p1",
+        user_id: "u1",
+        key: "k1",
+        rpc: "ResolveTags",
+        caller: None,
+    };
+    let mut tx = pool.begin().await.expect("begin");
+    let first = idem::claim(&mut tx, &table, &c, b"abc")
+        .await
+        .expect("claim");
+    assert_eq!(first, Claimed::Fresh);
+    idem::record(&mut tx, &table, &c, b"R1")
+        .await
+        .expect("record");
+    tx.commit().await.expect("commit");
+
+    let mut tx = pool.begin().await.expect("begin retry");
+    let again = idem::claim(&mut tx, &table, &c, b"abc")
+        .await
+        .expect("retry");
+    tx.commit().await.expect("commit retry");
+    assert_eq!(again, Claimed::Replay(b"R1".to_vec()));
 }

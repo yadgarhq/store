@@ -12,7 +12,10 @@
 //! reads and writes these columns, with primary key
 //! `(project_id, user_id, idem_key)`:
 //!
-//! - `project_id`, `user_id`, `idem_key`: the scope and the key.
+//! - `project_id`, `user_id`, `idem_key`: the scope and the key. These three
+//!   SHOULD use `COLLATE utf8mb4_bin`. The default `utf8mb4_uca1400_ai_ci`
+//!   folds case and accents (and can ignore trailing spaces), so two distinct
+//!   keys, users or projects can match one row and replay its response.
 //! - `rpc`: the operation the key was first used for.
 //! - `response`: the stored answer, empty until [`record`] runs.
 //! - `request_fingerprint`: `BINARY(32)`, nullable, the SHA-256 of the payload.
@@ -20,6 +23,21 @@
 //!
 //! Widths are the consumer's choice. The crate ships no DDL: a migration is
 //! checksummed, so its SQL is a literal in the consumer.
+//!
+//! # The transaction contract
+//!
+//! [`claim`] MUST be the first read in `tx`, or `tx` MUST run at READ
+//! COMMITTED. A transaction at REPEATABLE READ that read anything before the
+//! claim holds a read view older than a concurrent first call's commit. With
+//! `innodb_snapshot_isolation=ON` (the MariaDB default from 11.6), the
+//! claim's INSERT then fails with error 1020 (`ER_CHECKREAD`, "Record has
+//! changed since last read"). The caller gets [`IdemError::Database`], not
+//! [`Claimed::Replay`]. Measured on MariaDB 11.8.9.
+//!
+//! The replay read is a locking read (`FOR UPDATE`). It reads the latest
+//! committed row and holds its lock to the end of `tx`. It changes the
+//! outcome only when the read view is older than the commit and
+//! `innodb_snapshot_isolation=OFF`: a plain read would then miss the row.
 
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, MySql, Row, Transaction};
@@ -101,6 +119,11 @@ pub fn fingerprint(payload: &[u8]) -> [u8; 32] {
 }
 
 /// Take the claim on `claim.key` inside `tx`.
+///
+/// Call it as the first read in `tx`, or run `tx` at READ COMMITTED. A
+/// REPEATABLE READ transaction that read first can get
+/// [`IdemError::Database`] with error 1020 when a concurrent claim of the
+/// same key committed after that read; see the module's transaction contract.
 pub async fn claim(
     tx: &mut Transaction<'_, MySql>,
     table: &ClaimTable,
@@ -111,9 +134,9 @@ pub async fn claim(
         return Ok(Claimed::Fresh);
     }
     let digest = fingerprint(payload);
-    // AUDIT: the table name is validated by `ClaimTable::new`; every value is bound.
+    // AUDIT: the table name is validated by `ClaimTable::new` (no backtick); every value is bound.
     let insert = sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO {} (project_id, user_id, idem_key, rpc, response, \
+        "INSERT INTO `{}` (project_id, user_id, idem_key, rpc, response, \
          request_fingerprint, caller_fingerprint) VALUES (?, ?, ?, ?, '', ?, ?)",
         table.name
     )))
@@ -142,9 +165,9 @@ pub async fn record(
     if claim.key.is_empty() {
         return Ok(());
     }
-    // AUDIT: the table name is validated by `ClaimTable::new`; every value is bound.
+    // AUDIT: the table name is validated by `ClaimTable::new` (no backtick); every value is bound.
     sqlx::query(AssertSqlSafe(format!(
-        "UPDATE {} SET response = ? WHERE project_id = ? AND user_id = ? AND idem_key = ?",
+        "UPDATE `{}` SET response = ? WHERE project_id = ? AND user_id = ? AND idem_key = ?",
         table.name
     )))
     .bind(response)
@@ -161,16 +184,18 @@ fn is_duplicate(e: &sqlx::Error) -> bool {
         .is_some_and(|d| d.is_unique_violation())
 }
 
-/// Read the stored row (a locking read sees the latest committed row) and decide.
+/// Read the stored row with a locking read and decide. The read sees the
+/// latest committed row only when the INSERT got past the read-view check:
+/// see the module's transaction contract.
 async fn replay(
     tx: &mut Transaction<'_, MySql>,
     table: &ClaimTable,
     claim: &Claim<'_>,
     digest: &[u8; 32],
 ) -> Result<Claimed, IdemError> {
-    // AUDIT: the table name is validated by `ClaimTable::new`; every value is bound.
+    // AUDIT: the table name is validated by `ClaimTable::new` (no backtick); every value is bound.
     let row = sqlx::query(AssertSqlSafe(format!(
-        "SELECT rpc, response, request_fingerprint, caller_fingerprint FROM {} \
+        "SELECT rpc, response, request_fingerprint, caller_fingerprint FROM `{}` \
          WHERE project_id = ? AND user_id = ? AND idem_key = ? FOR UPDATE",
         table.name
     )))

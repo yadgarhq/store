@@ -21,7 +21,7 @@ const DDL: &str = "CREATE TABLE claim_write (
   caller_fingerprint  BINARY(32)      NULL DEFAULT NULL,
   created_at          TIMESTAMP       NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (project_id, user_id, idem_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 
 /// A pool onto a fresh database holding `claim_write`.
 async fn pool_with_table(db: &str) -> MySqlPool {
@@ -193,4 +193,22 @@ async fn stored_none_retry_caller_same_payload_replays() {
     commit_first(&pool, "k2", b"abc", None, b"R1").await;
     let out = retry(&pool, "k2", b"abc", Some(&F1)).await;
     assert_eq!(out, Claimed::Replay(b"R1".to_vec()));
+}
+
+// N3: a stored caller with a NULL request fingerprint, and a retry with no
+// caller: a stored NULL is no difference, so the retry replays.
+#[tokio::test]
+async fn stored_caller_null_request_retry_none_replays() {
+    use yadgar_store::idem::Claimed;
+    let pool = pool_with_table("store_idem_caller_12").await;
+    sqlx::query(
+        "INSERT INTO claim_write (project_id, user_id, idem_key, rpc, response, \
+         request_fingerprint, caller_fingerprint) VALUES ('p1', 'u1', 'k3', 'ResolveTags', 'R3', NULL, ?)",
+    )
+    .bind(&F1[..])
+    .execute(&pool)
+    .await
+    .expect("seed row");
+    let out = retry(&pool, "k3", b"abc", None).await;
+    assert_eq!(out, Claimed::Replay(b"R3".to_vec()));
 }
