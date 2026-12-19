@@ -9,14 +9,16 @@
 //! monolith one layer down.
 //!
 //! So: this crate provides pools, transactions, migration running, capability
-//! probing, credential acquisition and a backup harness. The adapters that
-//! encode a module's schema ship inside that module's own repository.
+//! probing, credential acquisition, a backup harness and the idempotency claim.
+//! The adapters that encode a module's schema ship inside that module's own
+//! repository.
 
 #![forbid(unsafe_code)]
 
 pub mod backup;
 pub mod capability;
 pub mod credentials;
+pub mod idem;
 pub mod migrate;
 pub mod pool;
 pub mod probe;
