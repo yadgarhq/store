@@ -22,3 +22,6 @@ pub mod idem;
 pub mod migrate;
 pub mod pool;
 pub mod probe;
+pub mod system_user;
+
+pub use system_user::SYSTEM_USER_ID;
