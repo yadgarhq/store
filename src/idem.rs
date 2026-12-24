@@ -42,6 +42,10 @@
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, MySql, Row, Transaction};
 
+/// The same unit on PostgreSQL (ADR-1638, memory M16).
+#[cfg(feature = "postgres")]
+pub mod pg;
+
 /// Refusal text for a key already used under another rpc.
 pub const DIFFERENT_OPERATION: &str =
     "this idempotency key was already used for a different operation";

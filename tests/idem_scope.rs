@@ -212,3 +212,26 @@ async fn record_is_scoped_to_its_own_user() {
         Claimed::Replay(b"R2".to_vec())
     );
 }
+
+/// The OTHER project claims and records first; then both projects replay and
+/// each must get its own stored response. The tests above never make the
+/// second scope replay, so a replay or record `WHERE` without `project_id`
+/// would pass them.
+#[tokio::test]
+async fn replay_is_scoped_by_project() {
+    use yadgar_store::idem::Claimed;
+    let pool = setup("store_idem_scope_replay_project_1").await;
+    claim_commit(&pool, "p2", "u1", "k1", "ResolveTags", b"abc").await;
+    record_commit(&pool, "p2", "u1", "k1", "ResolveTags", b"R2").await;
+    claim_commit(&pool, "p1", "u1", "k1", "ResolveTags", b"abc").await;
+    record_commit(&pool, "p1", "u1", "k1", "ResolveTags", b"R1").await;
+
+    assert_eq!(
+        claim_commit(&pool, "p1", "u1", "k1", "ResolveTags", b"abc").await,
+        Claimed::Replay(b"R1".to_vec())
+    );
+    assert_eq!(
+        claim_commit(&pool, "p2", "u1", "k1", "ResolveTags", b"abc").await,
+        Claimed::Replay(b"R2".to_vec())
+    );
+}

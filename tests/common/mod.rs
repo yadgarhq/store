@@ -12,6 +12,8 @@
 
 #![allow(dead_code)]
 
+pub mod pg;
+
 use sqlx::{Connection, MySqlConnection, MySqlPool};
 use yadgar_store::credentials::Secret;
 use yadgar_store::migrate::{Migration, MigrationSet};

@@ -140,6 +140,10 @@ use sqlx::{AssertSqlSafe, MySqlPool};
 mod checksum;
 use checksum::{add_checksum_column, verify_checksums};
 
+/// The PostgreSQL ledger and lock (ADR-1638, memory M16).
+#[cfg(feature = "postgres")]
+pub mod pg;
+
 /// Where the applied version is recorded. One row per applied migration, never
 /// updated — so the history is readable, not just the high-water mark. The one
 /// exception is the one-time backfill of `checksum` on a row written before

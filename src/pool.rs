@@ -20,8 +20,12 @@ use sqlx::MySqlPool;
 use crate::credentials::Secret;
 
 mod error;
+#[cfg(feature = "postgres")]
+pub mod pg;
+mod sizing;
 mod user_cap;
 pub use error::PoolError;
+pub(crate) use sizing::Sizing;
 
 /// Re-exported so a `-db` binary names the transport mode through the seam that
 /// already owns connections, instead of reaching into sqlx for a type this crate
@@ -238,74 +242,25 @@ impl PoolConfig {
         Ok(())
     }
 
-    /// Refuse a zero pool setting (operator ruling 2026-10-03).
-    ///
-    /// Zero is never a working value for any of these: an acquire timeout of
-    /// zero fails every acquire that has to wait, an idle timeout or lifetime
-    /// of zero closes connections as fast as the pool opens them, and a reserve
-    /// of zero leaves a non-admin operator no way in. Each `-db` chart's schema
-    /// already demands an integer of at least one; this is the same rule held
-    /// where the values are used, so a caller that skips the chart cannot
-    /// reach the engine with one.
-    fn check_pool_settings(&self) -> Result<(), PoolError> {
-        for (field, chart_key, zero) in [
-            (
-                "acquire_timeout",
-                "database.acquireTimeoutSeconds",
-                self.acquire_timeout.is_zero(),
-            ),
-            (
-                "idle_timeout",
-                "database.idleTimeoutSeconds",
-                self.idle_timeout.is_zero(),
-            ),
-            (
-                "max_lifetime",
-                "database.maxLifetimeSeconds",
-                self.max_lifetime.is_zero(),
-            ),
-            (
-                "operator_reserve",
-                "database.engineOperatorReserve",
-                self.operator_reserve == 0,
-            ),
-        ] {
-            if zero {
-                return Err(PoolError::InvalidPoolSetting {
-                    field,
-                    chart_key,
-                    value: "0".to_string(),
-                });
-            }
+    /// The engine-neutral half of this config: the sizes and durations the
+    /// headroom check reads. Shared with the PostgreSQL path, so both engines
+    /// refuse the same configurations with the same messages.
+    pub(crate) fn sizing(&self) -> Sizing {
+        Sizing {
+            max_connections: self.max_connections,
+            replicas: self.replicas,
+            engine_max_connections: self.engine_max_connections,
+            operator_reserve: self.operator_reserve,
+            acquire_timeout: self.acquire_timeout,
+            idle_timeout: self.idle_timeout,
+            max_lifetime: self.max_lifetime,
         }
-        Ok(())
     }
 
     /// Refuse a configuration whose replicas would exhaust the engine, or whose
     /// pool settings are zero.
     pub fn check_engine_headroom(&self) -> Result<(), PoolError> {
-        self.check_pool_settings()?;
-
-        if self.max_connections < MIN_CONNECTIONS {
-            return Err(PoolError::InvalidSize {
-                max_connections: self.max_connections,
-                minimum: MIN_CONNECTIONS,
-            });
-        }
-
-        let requested = self.max_connections.saturating_mul(self.replicas.max(1));
-        let usable = self
-            .engine_max_connections
-            .saturating_sub(self.operator_reserve);
-
-        if requested > usable {
-            return Err(PoolError::WouldExhaustEngine {
-                requested,
-                available: self.engine_max_connections,
-                reserved: self.operator_reserve,
-            });
-        }
-        Ok(())
+        self.sizing().check()
     }
 }
 
