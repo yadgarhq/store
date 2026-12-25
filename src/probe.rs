@@ -115,6 +115,99 @@ async fn probe_ok(conn: &mut MySqlConnection, sql: &'static str) -> Result<bool,
     }
 }
 
+/// The PostgreSQL probe (memory M10, ADR-1638): `vector` and `fulltext-bm25`.
+///
+/// Both capabilities come from extensions — pgvector and pg_textsearch — and on
+/// PostgreSQL an extension exists per DATABASE, not per server. So the question
+/// is asked on the serving connection, in the serving database, and the answer
+/// is the server evaluating or rejecting one expression from each extension.
+/// That is a probe in D69's sense; reading `pg_extension` instead would be a
+/// catalogue lookup standing in for the capability, which is the inference D69
+/// refuses one level down.
+///
+/// **Both run on a `SELECT`-only grant**, measured 2026-12-25 against
+/// PostgreSQL 17.12 with pgvector 1.0.0 and pg_textsearch 1.6.1, as a role
+/// holding `CONNECT`, `USAGE` on `public` and `SELECT`, with `CREATE TEMP
+/// TABLE` refused on the same connection (`tests/probe_postgres.rs`).
+///
+/// Only these two are probed here. Transactions, JSON and row locking are what
+/// every PostgreSQL 17 has, and the -db asserts them from server identity; this
+/// module adds what identity cannot tell — whether this database has the
+/// extensions.
+#[cfg(feature = "postgres")]
+pub mod pg {
+    use sqlx::PgConnection;
+
+    use crate::capability::{Capability, CapabilityReport, Determination};
+
+    /// pgvector's L2 distance over two literals. No table, no DDL. Without the
+    /// extension the server answers `42704`, `type "vector" does not exist`.
+    const VECTOR_PROBE: &str = "SELECT '[1,2]'::vector <-> '[3,4]'::vector";
+    const VECTOR_ABSENT: &str = "the `vector` extension (pgvector) is not created in this database, or its schema is not on the search_path";
+
+    /// pg_textsearch's query constructor over a literal. The scoring operator
+    /// `<@>` is not usable here: it refuses a constant left operand, and
+    /// `bm25_text_text_score` needs a `bm25` index — both index-dependent, so
+    /// second-pass probes. `to_bm25query(text)` is the extension's own type and
+    /// function, needing neither. Without the extension the server answers
+    /// `42883`, `function to_bm25query(unknown) does not exist`.
+    const BM25_PROBE: &str = "SELECT to_bm25query('probe')::text";
+    const BM25_ABSENT: &str = "the `pg_textsearch` extension is not created in this database, or its schema is not on the search_path";
+
+    /// Probe both into a new report.
+    pub async fn run(conn: &mut PgConnection) -> Result<CapabilityReport, sqlx::Error> {
+        let mut report = CapabilityReport::default();
+        probe_into(conn, &mut report).await?;
+        Ok(report)
+    }
+
+    /// Probe both into an existing report, so a -db can add the two answers
+    /// to the capabilities it asserted from server identity and check ONE
+    /// report. Last write wins, as [`CapabilityReport::record`] documents.
+    ///
+    /// Run it OUTSIDE a transaction. An absent extension is a rejected
+    /// statement, and PostgreSQL aborts the enclosing transaction on one.
+    pub async fn probe_into(
+        conn: &mut PgConnection,
+        report: &mut CapabilityReport,
+    ) -> Result<(), sqlx::Error> {
+        for (cap, sql, absent) in [
+            (Capability::Vector, VECTOR_PROBE, VECTOR_ABSENT),
+            (Capability::FullTextBm25, BM25_PROBE, BM25_ABSENT),
+        ] {
+            if evaluates(conn, sql).await? {
+                report.record(cap, true, Determination::Probed);
+            } else {
+                report.record_with_message(cap, false, Determination::Probed, absent);
+            }
+        }
+        Ok(())
+    }
+
+    /// Did the server evaluate this expression?
+    ///
+    /// NARROWER than the MariaDB `probe_ok`, on purpose. Only `42704`
+    /// (undefined_object: the type is unknown) and `42883` (undefined_function)
+    /// mean "this extension is not here". Every other error propagates,
+    /// server-returned or not: a `42501` from a grant narrower than measured, a
+    /// `57P01` from a terminated backend, a timeout. Each of those reported as
+    /// absence would print "create `pg_textsearch`" at an operator whose
+    /// database already has it.
+    ///
+    /// `sql` is `&'static str` for the reason `probe_ok`'s is.
+    async fn evaluates(conn: &mut PgConnection, sql: &'static str) -> Result<bool, sqlx::Error> {
+        match sqlx::query(sql).fetch_optional(&mut *conn).await {
+            Ok(_) => Ok(true),
+            Err(sqlx::Error::Database(e))
+                if matches!(e.code().as_deref(), Some("42704" | "42883")) =>
+            {
+                Ok(false)
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! `probe_ok`'s two error arms, which are the entire point of this module.
