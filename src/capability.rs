@@ -173,6 +173,11 @@ impl std::fmt::Display for Determination {
 pub struct CapabilityReport {
     offered: BTreeMap<Capability, Determination>,
     absent: BTreeMap<Capability, Determination>,
+    /// What the operator should read beside a determination, keyed like the
+    /// two maps above. Written only by [`Self::record_with_message`], and
+    /// cleared by every record, so a message never outlives the write it
+    /// explains.
+    messages: BTreeMap<Capability, String>,
 }
 
 impl CapabilityReport {
@@ -195,6 +200,7 @@ impl CapabilityReport {
     /// class: [`Self::determination`] would report the superseded provenance in
     /// the boot error, and provenance is what D69 is for.
     pub fn record(&mut self, cap: Capability, present: bool, how: Determination) {
+        self.messages.remove(&cap);
         if present {
             self.absent.remove(&cap);
             self.offered.insert(cap, how);
@@ -202,6 +208,34 @@ impl CapabilityReport {
             self.offered.remove(&cap);
             self.absent.insert(cap, how);
         }
+    }
+
+    /// [`Self::record`], plus a message an operator can act on.
+    ///
+    /// Added for the PostgreSQL probe (memory M10), where an absence has a
+    /// remedy the determination alone cannot name: "fulltext-bm25 (probed)"
+    /// says what is missing, and "the `pg_textsearch` extension is not created
+    /// in this database" says what to create. The message is DATA, carried into
+    /// [`CapabilityError::MissingWithProvenance`], for the reason the
+    /// assertion's citation is.
+    ///
+    /// Same ordering contract as [`Self::record`]: the later call wins, and its
+    /// message replaces, or a plain `record` clears, the earlier one.
+    pub fn record_with_message(
+        &mut self,
+        cap: Capability,
+        present: bool,
+        how: Determination,
+        message: impl Into<String>,
+    ) {
+        self.record(cap, present, how);
+        self.messages.insert(cap, message.into());
+    }
+
+    /// The message recorded with this capability's latest determination, if
+    /// that record carried one.
+    pub fn message(&self, cap: Capability) -> Option<&str> {
+        self.messages.get(&cap).map(String::as_str)
     }
 
     pub fn offers(&self, cap: Capability) -> bool {
@@ -239,16 +273,47 @@ impl CapabilityReport {
     /// Check against what a module requires, reporting **every** gap with the
     /// provenance of each.
     pub fn satisfies(&self, required: &CapabilitySet) -> Result<(), CapabilityError> {
-        let missing: Vec<(Capability, Option<Determination>)> = required
+        let missing: Vec<Gap> = required
             .iter()
             .filter(|cap| !self.offers(*cap))
-            .map(|cap| (cap, self.determination(cap).cloned()))
+            .map(|cap| Gap {
+                capability: cap,
+                determination: self.determination(cap).cloned(),
+                message: self.message(cap).map(str::to_string),
+            })
             .collect();
 
         if missing.is_empty() {
             Ok(())
         } else {
             Err(CapabilityError::MissingWithProvenance(missing))
+        }
+    }
+}
+
+/// One capability a module requires and the engine lacks, with what is known
+/// about why.
+///
+/// A struct rather than the `(Capability, Option<Determination>)` pair it
+/// replaces, because M10 added a third thing to carry and a positional triple
+/// is a place to swap two fields silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gap {
+    pub capability: Capability,
+    /// How the absence was established; `None` when nothing recorded it.
+    pub determination: Option<Determination>,
+    /// What the operator should do about it, when the record said
+    /// ([`CapabilityReport::record_with_message`]).
+    pub message: Option<String>,
+}
+
+impl std::fmt::Display for Gap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.determination, &self.message) {
+            (Some(d), Some(m)) => write!(f, "{} ({d}: {m})", self.capability),
+            (Some(d), None) => write!(f, "{} ({d})", self.capability),
+            (None, Some(m)) => write!(f, "{} (not established: {m})", self.capability),
+            (None, None) => write!(f, "{} (not established)", self.capability),
         }
     }
 }
@@ -269,13 +334,7 @@ pub enum CapabilityError {
          capability degrades its answers instead of failing. Each gap names how \
          it was established (D69) — an asserted gap is a documented belief about \
          a version, not something this engine was asked.",
-        .0.iter()
-            .map(|(cap, how)| match how {
-                Some(d) => format!("{cap} ({d})"),
-                None => format!("{cap} (not established)"),
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        .0.iter().map(Gap::to_string).collect::<Vec<_>>().join(", ")
     )]
-    MissingWithProvenance(Vec<(Capability, Option<Determination>)>),
+    MissingWithProvenance(Vec<Gap>),
 }
