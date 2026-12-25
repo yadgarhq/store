@@ -297,7 +297,11 @@ impl CapabilityReport {
 /// A struct rather than the `(Capability, Option<Determination>)` pair it
 /// replaces, because M10 added a third thing to carry and a positional triple
 /// is a place to swap two fields silently.
+///
+/// `#[non_exhaustive]`, so a fourth field is not another breaking change. A
+/// caller reads the fields; only this crate builds one.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Gap {
     pub capability: Capability,
     /// How the absence was established; `None` when nothing recorded it.

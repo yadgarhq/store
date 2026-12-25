@@ -124,6 +124,13 @@ async fn vector_is_probed_present_when_the_extension_is_created() {
     assert_eq!(report.message(Capability::Vector), None);
     // Only `vector` was created, so the other one is absent — and says why.
     assert!(!report.offers(Capability::FullTextBm25));
+    let bm25 = report
+        .message(Capability::FullTextBm25)
+        .expect("an absent fulltext-bm25 carries a message");
+    assert!(
+        bm25.contains("`pg_textsearch`"),
+        "the message must name the missing extension: {bm25}"
+    );
 }
 
 /// Criterion 2: `pg_textsearch` created → `fulltext-bm25` present, determined
@@ -226,8 +233,53 @@ async fn a_dropped_connection_propagates_and_is_never_reported_as_absence() {
     let err = probe::pg::run(&mut victim)
         .await
         .expect_err("a terminated connection must fail the probe, not answer it");
-    assert!(
-        !matches!(err, sqlx::Error::Database(ref e) if matches!(e.code().as_deref(), Some("42704" | "42883"))),
-        "a terminated backend must not arrive as an undefined-object answer: {err:?}"
-    );
+    // Measured 2026-12-25 on PostgreSQL 17.12, three runs of three: the
+    // terminated backend's last word arrives as a FATAL `57P01`
+    // (admin_shutdown), a `Database` error, before the socket closes. So the
+    // assertion is not "never `Database`", which PostgreSQL makes false; it is
+    // EXACTLY that code, or a transport error if the socket closes first. Any
+    // other code — `42704` and `42883` above all — fails.
+    match err {
+        sqlx::Error::Database(ref e) => assert_eq!(
+            e.code().as_deref(),
+            Some("57P01"),
+            "a terminated backend must arrive as admin_shutdown: {err:?}"
+        ),
+        sqlx::Error::Io(_) | sqlx::Error::Protocol(_) => {}
+        other => panic!("a terminated backend must be 57P01 or a transport error: {other:?}"),
+    }
+}
+
+/// PROPAGATION of a SERVER error that is not "undefined". A `42501` is the
+/// server refusing the role, on a database that HAS the extension; reporting
+/// it as absence would print "create `pg_textsearch`" at an operator whose
+/// database already has it. Only `42704` and `42883` mean absent.
+#[tokio::test]
+async fn a_permission_error_propagates_and_is_never_reported_as_absence() {
+    let mut conn = select_only(
+        "store_m10_perm",
+        Extensions {
+            vector: true,
+            pg_textsearch: true,
+        },
+    )
+    .await;
+    let mut db = superuser_on("store_m10_perm").await;
+    sqlx::raw_sql("REVOKE EXECUTE ON FUNCTION to_bm25query(text) FROM PUBLIC")
+        .execute(&mut db)
+        .await
+        .expect("revoke");
+    let _ = db.close().await;
+
+    match probe::pg::run(&mut conn).await {
+        Err(sqlx::Error::Database(e)) => assert_eq!(
+            e.code().as_deref(),
+            Some("42501"),
+            "the refusal must arrive as insufficient_privilege: {e}"
+        ),
+        other => panic!(
+            "a permission refusal must propagate as a server error, not an \
+             answer about the extension: {other:?}"
+        ),
+    }
 }

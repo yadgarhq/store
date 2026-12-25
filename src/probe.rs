@@ -143,7 +143,7 @@ pub mod pg {
     /// pgvector's L2 distance over two literals. No table, no DDL. Without the
     /// extension the server answers `42704`, `type "vector" does not exist`.
     const VECTOR_PROBE: &str = "SELECT '[1,2]'::vector <-> '[3,4]'::vector";
-    const VECTOR_ABSENT: &str = "the `vector` extension (pgvector) is not created in this database";
+    const VECTOR_ABSENT: &str = "the `vector` extension (pgvector) is not created in this database, or its schema is not on the search_path";
 
     /// pg_textsearch's query constructor over a literal. The scoring operator
     /// `<@>` is not usable here: it refuses a constant left operand, and
@@ -152,7 +152,7 @@ pub mod pg {
     /// function, needing neither. Without the extension the server answers
     /// `42883`, `function to_bm25query(unknown) does not exist`.
     const BM25_PROBE: &str = "SELECT to_bm25query('probe')::text";
-    const BM25_ABSENT: &str = "the `pg_textsearch` extension is not created in this database";
+    const BM25_ABSENT: &str = "the `pg_textsearch` extension is not created in this database, or its schema is not on the search_path";
 
     /// Probe both into a new report.
     pub async fn run(conn: &mut PgConnection) -> Result<CapabilityReport, sqlx::Error> {
