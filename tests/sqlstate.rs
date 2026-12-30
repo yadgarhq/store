@@ -211,3 +211,44 @@ fn the_retry_budget_is_adr_1616s() {
     assert_eq!(Contention::Deadlock.retries(), 3);
     assert_eq!(Contention::LockTimeout.retries(), 0);
 }
+
+/// MariaDB 1020 (`ER_CHECKREAD`, "Record has changed since last read") is the
+/// lost race of a snapshot-isolated transaction: it read a row, another
+/// transaction changed the row and committed, and the first one then locked
+/// the row. ADR-1616 rules the retry of 1213; 1020 is the same kind of loss —
+/// the whole transaction runs again and the second run reads the new row — so
+/// it joins the 1213 arm, not the 1205 arm (yaadgaar 1430).
+#[tokio::test]
+async fn mariadb_1020_is_a_deadlock_class_conflict() {
+    maria_rows("store_my_sqlstate_snap").await;
+    let mut a = maria("store_my_sqlstate_snap").await;
+    let mut b = maria("store_my_sqlstate_snap").await;
+    sqlx::query("SET SESSION innodb_snapshot_isolation = ON")
+        .execute(&mut a)
+        .await
+        .expect("snapshot isolation");
+    sqlx::query("BEGIN").execute(&mut a).await.expect("begin");
+    sqlx::query("SELECT v FROM r WHERE id = 1")
+        .fetch_one(&mut a)
+        .await
+        .expect("a reads row 1: the snapshot starts here");
+    sqlx::query("UPDATE r SET v = 1 WHERE id = 1")
+        .execute(&mut b)
+        .await
+        .expect("b changes row 1 and commits");
+    let e = sqlx::query("SELECT v FROM r WHERE id = 1 FOR UPDATE")
+        .fetch_one(&mut a)
+        .await
+        .expect_err("a locks a row that changed after its snapshot");
+    let number = e
+        .as_database_error()
+        .and_then(|d| d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+        .map(|d| d.number());
+    assert_eq!(number, Some(1020), "{e}");
+    assert_eq!(classify(&e), Some(Contention::Deadlock), "{e}");
+    assert_eq!(
+        classify(&e).map(Contention::retries),
+        Some(DEADLOCK_RETRIES),
+        "{e}"
+    );
+}
