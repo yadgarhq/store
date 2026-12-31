@@ -13,9 +13,12 @@
 //! `(project_id, user_id, idem_key)`:
 //!
 //! - `project_id`, `user_id`, `idem_key`: the scope and the key. These three
-//!   SHOULD use `COLLATE utf8mb4_bin`. The default `utf8mb4_uca1400_ai_ci`
-//!   folds case and accents (and can ignore trailing spaces), so two distinct
-//!   keys, users or projects can match one row and replay its response.
+//!   MUST use `COLLATE utf8mb4_nopad_bin` (ADR-1808), so they compare
+//!   byte-exact. The default `utf8mb4_uca1400_ai_ci` folds case and accents.
+//!   `utf8mb4_bin` is NOT enough: on MariaDB 11.8 it is a PAD SPACE
+//!   collation, so `'k ' = 'k'` is true (measured on 11.8.9). Under either,
+//!   two distinct keys, users or projects can match one row and replay its
+//!   response. `tests/idem_collation.rs` holds `k` and `k ` as two claims.
 //! - `rpc`: the operation the key was first used for.
 //! - `response`: the stored answer, empty until [`record`] runs.
 //! - `request_fingerprint`: `BINARY(32)`, nullable, the SHA-256 of the payload.
