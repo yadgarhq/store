@@ -12,7 +12,7 @@
 //! `rolconnlimit` rather than `@@max_user_connections`, and sqlx's PostgreSQL
 //! options read the libpq environment, which the MariaDB options never did.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -117,6 +117,13 @@ fn ssl_mode_name(mode: PgSslMode) -> &'static str {
 }
 
 impl PgPoolConfig {
+    /// Every file the pool reads at boot (ADR-0523): the authority sqlx loads
+    /// from [`PgPoolConfig::ssl_root_cert`], and nothing when it is unset. See
+    /// [`crate::pool::PoolConfig::watched_files`].
+    pub fn watched_files(&self) -> Vec<&Path> {
+        self.ssl_root_cert.iter().map(PathBuf::as_path).collect()
+    }
+
     /// Connection string **without** the credential, for logs and errors.
     pub fn dsn(&self) -> String {
         format!(

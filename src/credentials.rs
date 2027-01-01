@@ -7,7 +7,7 @@
 //! seam that already owns pools, transactions and connection handling owns this
 //! too. Module code sees neither.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A resolved credential.
 ///
@@ -50,6 +50,17 @@ pub enum CredentialSource {
 }
 
 impl CredentialSource {
+    /// Every file [`CredentialSource::resolve`] reads, in the order it reads
+    /// them (ADR-0523). The consumer adds each to its watch set with
+    /// `yadgar_lifecycle::rotate::Inputs::also`, so the credential rotates
+    /// through the same exit-on-change path as every other boot read. The read
+    /// happens here, not in the consumer's `src/`, so this crate owns the list.
+    pub fn watched_files(&self) -> Vec<&Path> {
+        match self {
+            Self::SecretFile(path) => vec![path.as_path()],
+        }
+    }
+
     pub fn resolve(&self) -> Result<Secret, CredentialError> {
         match self {
             Self::SecretFile(path) => {
