@@ -18,6 +18,8 @@
 //! **THE TIMEOUT IS PER LOCK WAIT, NOT PER TRANSACTION.** PostgreSQL applies
 //! `lock_timeout` to each wait on its own, so a transaction that waits twice
 //! (a claim row, then an entity row) can pass the caller's deadline in total.
+//! [`relock`] re-arms it from what is left before each later wait (ADR-1919
+//! (3)).
 
 use std::time::Duration;
 
@@ -56,4 +58,50 @@ pub async fn set_local_lock_timeout(
         .execute(&mut *conn)
         .await?;
     Ok(wait)
+}
+
+/// Why [`relock`] sent nothing, or what the server said.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RelockError {
+    /// The caller's deadline leaves no time for another lock wait.
+    #[error("the caller's deadline passed before the next lock wait")]
+    Spent,
+    /// The server refused the `SET LOCAL`.
+    #[error("could not re-arm lock_timeout: {0}")]
+    Database(#[from] sqlx::Error),
+}
+
+/// The `lock_timeout` a re-arm sets for a caller that allows `bound`:
+/// [`RelockError::Spent`] when `bound` is zero, else [`lock_wait`]`(bound)`.
+///
+/// Zero is checked BEFORE [`lock_wait`], which raises it to
+/// [`LOCK_WAIT_FLOOR`]: for the first wait of a transaction a 1 ms floor is
+/// right (the `-db` refuses a spent deadline before it begins), but before a
+/// later wait a zero bound means the caller is already giving up, and the
+/// answer is the caller's DEADLINE_EXCEEDED, not a 1 ms wait that answers
+/// UNAVAILABLE.
+pub fn relock_wait(bound: Duration) -> Result<Duration, RelockError> {
+    if bound.is_zero() {
+        return Err(RelockError::Spent);
+    }
+    Ok(lock_wait(bound))
+}
+
+/// Re-arm `lock_timeout` before a second or later statement of the same
+/// transaction that can wait on a lock (ADR-1919 (3), yaadgaar #1501, #1518).
+///
+/// [`set_local_lock_timeout`] bounds the FIRST wait. PostgreSQL applies
+/// `lock_timeout` to each wait on its own, so a later wait would get the whole
+/// first bound again, and the two together could pass the caller's deadline.
+/// The caller passes what is left NOW, `Deadline::bound(ceiling)` in a `-db`
+/// (the ADR-1021 margin stays in `yadgar-dial`), so the waits together end by
+/// the deadline less its margin.
+///
+/// With nothing left it answers [`RelockError::Spent`] and sends nothing; the
+/// `-db` maps that to `DEADLINE_EXCEEDED`, as memory-db's and wiki-db's
+/// `Held::relock` do. `conn` MUST be inside the transaction.
+pub async fn relock(conn: &mut PgConnection, bound: Duration) -> Result<Duration, RelockError> {
+    relock_wait(bound)?;
+    Ok(set_local_lock_timeout(conn, bound).await?)
 }
