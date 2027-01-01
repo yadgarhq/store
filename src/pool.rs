@@ -11,7 +11,7 @@
 //! presents as intermittent "too many connections" under load, on whichever
 //! service happens to connect last, and scaling up makes it worse.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
@@ -205,6 +205,14 @@ fn ssl_mode_name(mode: MySqlSslMode) -> &'static str {
 }
 
 impl PoolConfig {
+    /// Every file the pool reads at boot (ADR-0523): the authority sqlx loads
+    /// from [`PoolConfig::ssl_ca`], and nothing when it is unset, because sqlx
+    /// then reads no file. The consumer adds each to its watch set with
+    /// `yadgar_lifecycle::rotate::Inputs::also`.
+    pub fn watched_files(&self) -> Vec<&Path> {
+        self.ssl_ca.iter().map(PathBuf::as_path).collect()
+    }
+
     /// Connection string **without** the credential.
     ///
     /// The credential is applied separately at connect time, because a DSN
