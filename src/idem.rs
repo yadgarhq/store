@@ -225,6 +225,31 @@ async fn replay(
     ))
 }
 
+/// Decide a stored claim against a lookup (ADR-1051 `LookupWrite`): a read of
+/// the claim by key that carries an rpc and a caller fingerprint but no
+/// request digest.
+///
+/// The same rule as [`claim`]'s decision: the rpc first, then the caller
+/// fingerprints when the stored claim carries one. A stored claim with no
+/// caller fingerprint replays, because the lookup has no request digest to
+/// compare instead. Never answers [`Claimed::Fresh`]: a miss is the caller's
+/// to report before it calls this.
+pub fn decide_lookup(
+    stored_rpc: &str,
+    response: Vec<u8>,
+    stored_caller: Option<&[u8]>,
+    rpc: &str,
+    caller: &[u8; 32],
+) -> Claimed {
+    if stored_rpc != rpc {
+        return Claimed::DifferentOperation;
+    }
+    match stored_caller {
+        Some(stored) if stored != &caller[..] => Claimed::Differs,
+        _ => Claimed::Replay(response),
+    }
+}
+
 /// The rpc first, then one fingerprint comparison: the caller's when both
 /// sides carry one, the request's otherwise. A stored NULL is no difference.
 fn decide(
