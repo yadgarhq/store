@@ -29,7 +29,10 @@ mod error;
 mod lock_wait;
 mod role_cap;
 pub use error::PgPoolError;
-pub use lock_wait::{lock_wait, set_local_lock_timeout, LOCK_WAIT_FLOOR, LOCK_WAIT_LIMIT};
+pub use lock_wait::{
+    lock_wait, relock, relock_wait, set_local_lock_timeout, RelockError, LOCK_WAIT_FLOOR,
+    LOCK_WAIT_LIMIT,
+};
 
 /// The libpq environment variables `sqlx` folds into a [`PgConnectOptions`]
 /// and this crate has no setter to override.

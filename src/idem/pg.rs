@@ -45,10 +45,22 @@
 //! REPEATABLE READ or SERIALIZABLE the INSERT fails with `40001` when a
 //! conflicting claim committed after `tx`'s snapshot, and the caller gets
 //! [`IdemError::Database`], not [`Claimed::Replay`]. Measured on PostgreSQL 17.
+//!
+//! # Two lock waits, one deadline
+//!
+//! A replay can wait twice: the INSERT on a concurrent first call's
+//! uncommitted row, then the `FOR UPDATE` on the stored row. PostgreSQL
+//! applies `lock_timeout` to each wait separately, so [`claim`] can pass the
+//! caller's deadline by up to the whole bound again. [`claim_within`] takes
+//! the caller's remaining bound and re-arms the timeout between the two
+//! statements (ADR-1919 (3)); a caller with a deadline uses it.
+
+use std::time::Duration;
 
 use sqlx::{AssertSqlSafe, Postgres, Row, Transaction};
 
 use super::{decide, fingerprint, Claim, ClaimTable, Claimed, IdemError};
+use crate::pool::pg::{relock, RelockError};
 
 /// Take the claim on `claim.key` inside `tx`. `tx` runs at READ COMMITTED;
 /// see the module's transaction contract.
@@ -62,6 +74,19 @@ pub async fn claim(
         return Ok(Claimed::Fresh);
     }
     let digest = fingerprint(payload);
+    if insert(tx, table, claim, &digest).await? {
+        return Ok(Claimed::Fresh);
+    }
+    replay(tx, table, claim, &digest).await
+}
+
+/// The claim's INSERT: true when it inserted the row, so the claim is fresh.
+async fn insert(
+    tx: &mut Transaction<'_, Postgres>,
+    table: &ClaimTable,
+    claim: &Claim<'_>,
+    digest: &[u8; 32],
+) -> Result<bool, IdemError> {
     // AUDIT: the table name is validated by `ClaimTable::new` (lowercase,
     // digits and underscore only, so no quote); every value is bound.
     let inserted = sqlx::query(AssertSqlSafe(format!(
@@ -79,10 +104,60 @@ pub async fn claim(
     .execute(&mut **tx)
     .await?
     .rows_affected();
-    if inserted == 1 {
+    Ok(inserted == 1)
+}
+
+/// Why [`claim_within`] failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ClaimWithinError {
+    /// What [`claim`] can answer.
+    #[error(transparent)]
+    Idem(#[from] IdemError),
+    /// The caller's deadline left no time to wait on the stored claim row.
+    #[error("the caller's deadline passed before the wait on the stored claim row")]
+    DeadlineSpent,
+}
+
+/// [`claim`], with `lock_timeout` re-armed before the replay's second lock
+/// wait (ADR-1919 (3), yaadgaar #1518).
+///
+/// **THE TWO WAITS.** The INSERT waits on another session's uncommitted insert
+/// of the same key; when that session commits, the replay's `SELECT ... FOR
+/// UPDATE` can wait again, on whoever holds the stored row. `claim` runs both
+/// under the one `lock_timeout` the caller set at `BEGIN`, so together they can
+/// pass the caller's deadline. Here, between the two statements, `bound` is
+/// called for what the caller's deadline allows NOW (`Deadline::bound(ceiling)`
+/// in a `-db`) and [`relock`] re-arms the timeout with it. With nothing left
+/// the answer is [`ClaimWithinError::DeadlineSpent`] and the replay is not
+/// sent.
+///
+/// `bound` is called only when the INSERT met a stored claim: a fresh claim
+/// makes one wait at most, the one the caller already bounded. The caller sets
+/// the first bound itself, with
+/// [`set_local_lock_timeout`](crate::pool::pg::set_local_lock_timeout), as the
+/// first statement after `BEGIN`. `tx` runs at READ COMMITTED, as for
+/// [`claim`].
+pub async fn claim_within(
+    tx: &mut Transaction<'_, Postgres>,
+    table: &ClaimTable,
+    claim: &Claim<'_>,
+    payload: &[u8],
+    bound: impl FnOnce() -> Duration,
+) -> Result<Claimed, ClaimWithinError> {
+    if claim.key.is_empty() {
         return Ok(Claimed::Fresh);
     }
-    replay(tx, table, claim, &digest).await
+    let digest = fingerprint(payload);
+    if insert(tx, table, claim, &digest).await? {
+        return Ok(Claimed::Fresh);
+    }
+    match relock(tx, bound()).await {
+        Ok(_) => {}
+        Err(RelockError::Spent) => return Err(ClaimWithinError::DeadlineSpent),
+        Err(RelockError::Database(e)) => return Err(IdemError::Database(e).into()),
+    }
+    Ok(replay(tx, table, claim, &digest).await?)
 }
 
 /// Store `response` under the key. An empty key is a no-op.

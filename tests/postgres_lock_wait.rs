@@ -13,7 +13,10 @@ use std::time::Duration;
 
 use common::pg::scratch_pool;
 use sqlx::{Acquire, PgConnection};
-use yadgar_store::pool::pg::{lock_wait, set_local_lock_timeout, LOCK_WAIT_FLOOR, LOCK_WAIT_LIMIT};
+use yadgar_store::pool::pg::{
+    lock_wait, relock, relock_wait, set_local_lock_timeout, RelockError, LOCK_WAIT_FLOOR,
+    LOCK_WAIT_LIMIT,
+};
 use yadgar_store::sqlstate::{classify, Contention};
 
 async fn shown(conn: &mut PgConnection) -> String {
@@ -42,6 +45,31 @@ fn a_spent_bound_waits_the_floor_never_zero() {
     // `lock_timeout = 0` DISABLES the timeout: the opposite of a spent deadline.
     assert_eq!(lock_wait(Duration::ZERO), LOCK_WAIT_FLOOR);
     assert_eq!(lock_wait(Duration::from_micros(500)), LOCK_WAIT_FLOOR);
+}
+
+/// ADR-1919 (3), yaadgaar #1518: a re-arm with nothing left refuses, where
+/// [`lock_wait`] would wait the floor. A spent deadline is the caller's
+/// DEADLINE_EXCEEDED, not a 1 ms lock wait that answers UNAVAILABLE.
+#[test]
+fn a_relock_with_a_spent_bound_is_refused_not_floored() {
+    assert!(matches!(
+        relock_wait(Duration::ZERO),
+        Err(RelockError::Spent)
+    ));
+}
+
+#[test]
+fn a_relock_with_time_left_waits_what_lock_wait_gives() {
+    assert_eq!(
+        relock_wait(Duration::from_millis(750)).expect("time left"),
+        Duration::from_millis(750)
+    );
+    // Under a millisecond but not zero: the caller has time left, so the
+    // floor applies, as for the first wait.
+    assert_eq!(
+        relock_wait(Duration::from_micros(500)).expect("time left"),
+        LOCK_WAIT_FLOOR
+    );
 }
 
 #[test]
@@ -135,4 +163,27 @@ async fn a_write_blocked_on_a_row_lock_gets_the_55p03_arm() {
 
     drop(tx);
     held.rollback().await.expect("release");
+}
+
+/// A re-arm inside the transaction replaces the first bound; a spent bound
+/// sends nothing and leaves the first bound in place.
+#[tokio::test]
+async fn relock_re_arms_the_timeout_and_a_spent_bound_sends_nothing() {
+    let pool = scratch_pool("store_pg_lock_wait_relock").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let mut tx = conn.begin().await.expect("begin");
+    set_local_lock_timeout(&mut tx, Duration::from_millis(900))
+        .await
+        .expect("first bound");
+    let set = relock(&mut tx, Duration::from_millis(300))
+        .await
+        .expect("re-arm");
+    assert_eq!(set, Duration::from_millis(300));
+    assert_eq!(shown(&mut tx).await, "300ms");
+    assert!(matches!(
+        relock(&mut tx, Duration::ZERO).await,
+        Err(RelockError::Spent)
+    ));
+    assert_eq!(shown(&mut tx).await, "300ms");
+    tx.rollback().await.expect("rollback");
 }
