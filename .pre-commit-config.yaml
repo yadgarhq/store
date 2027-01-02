@@ -25,7 +25,7 @@ repos:
   # `pre-commit autoupdate`.
 
   - repo: https://github.com/yadgarhq/actions
-    rev: v1.102.1
+    rev: v1.111.2
     hooks:
       - id: gitleaks
       - id: prettier
